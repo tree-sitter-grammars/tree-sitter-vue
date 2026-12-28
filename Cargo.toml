@@ -1,27 +1,27 @@
 [package]
-name = "tree-sitter-vue"
-description = "vue grammar for the tree-sitter parsing library"
-version = "0.1.0"
-keywords = ["incremental", "parsing", "vue"]
-categories = ["parsing", "text-editors"]
-repository = "https://github.com/tree-sitter-grammars/tree-sitter-vue"
-authors = ["Amaan Qureshi <amaanq12@gmail.com>"]
-edition = "2021"
+authors = [ "Amaan Qureshi <amaanq12@gmail.com>" ]
+autoexamples = false
+categories = [ "parser-implementations", "parsing", "text-editors" ]
+description = "Vue grammar for tree-sitter"
+edition = "2024"
+keywords = [ "incremental", "parsing", "tree-sitter", "vue" ]
 license = "MIT"
+name = "tree-sitter-vue"
+readme = "README.md"
+repository = "https://github.com/tree-sitter-grammars/tree-sitter-vue"
+version = "0.1.0"
 
 build = "bindings/rust/build.rs"
-include = [
-  "bindings/rust/*",
-  "grammar.js",
-  "queries/*",
-  "src/*"
-]
+include = [ "bindings/rust/*", "grammar.js", "queries/*", "src/*", "tree-sitter.json", "/LICENSE" ]
 
 [lib]
 path = "bindings/rust/lib.rs"
 
 [dependencies]
-tree-sitter = "~0.20.10"
+tree-sitter-language = "0.1"
 
 [build-dependencies]
-cc = "^1.0"
+cc = "1.2"
+
+[dev-dependencies]
+tree-sitter = "0.27.3"

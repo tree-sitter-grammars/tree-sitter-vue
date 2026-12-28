@@ -1,6 +1,7 @@
 LANGUAGE_NAME := tree-sitter-vue
 HOMEPAGE_URL := tree-sitter-grammars/tree-sitter-vue
 VERSION := 0.1.0
+DESCRIPTION := Vue grammar for tree-sitter
 
 # repository
 SRC_DIR := src

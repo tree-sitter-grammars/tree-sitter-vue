@@ -20,7 +20,6 @@ readme = "README.md"
 
 [project.urls]
 Homepage = "tree-sitter-grammars/tree-sitter-vue"
-Funding = ""
 
 [project.optional-dependencies]
 core = ["tree-sitter~=0.24"]
