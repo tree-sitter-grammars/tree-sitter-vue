@@ -1,0 +1,99 @@
+==================================
+Interpolation with tag-like text
+==================================
+
+<p>{{ a || '<anonymous>' }}</p>
+<p>{{ (e as Record<string, unknown>).n }}</p>
+<p>{{ a </b/.test(c) }}</p>
+
+---
+
+(document
+  (element
+    (start_tag
+      (tag_name))
+    (interpolation
+      (raw_text))
+    (end_tag
+      (tag_name)))
+  (element
+    (start_tag
+      (tag_name))
+    (interpolation
+      (raw_text))
+    (end_tag
+      (tag_name)))
+  (element
+    (start_tag
+      (tag_name))
+    (interpolation
+      (raw_text))
+    (end_tag
+      (tag_name))))
+
+==================================
+Special characters in text
+==================================
+
+<p>a > b && c < d <3 {e} }</p>
+<p>< a</p>
+
+---
+
+(document
+  (element
+    (start_tag
+      (tag_name))
+    (text)
+    (end_tag
+      (tag_name)))
+  (element
+    (start_tag
+      (tag_name))
+    (text)
+    (end_tag
+      (tag_name))))
+
+==================================
+Whitespace between nodes
+==================================
+
+<b>One</b> <i>Two</i>
+
+<p> Three {{ four }} five </p>
+
+---
+
+(document
+  (element
+    (start_tag
+      (tag_name))
+    (text)
+    (end_tag
+      (tag_name)))
+  (element
+    (start_tag
+      (tag_name))
+    (text)
+    (end_tag
+      (tag_name)))
+  (element
+    (start_tag
+      (tag_name))
+    (text)
+    (interpolation
+      (raw_text))
+    (text)
+    (end_tag
+      (tag_name))))
+
+==================================
+Text at EOF
+==================================
+
+One
+
+---
+
+(document
+  (text))

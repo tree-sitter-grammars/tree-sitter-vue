@@ -1,4 +1,5 @@
 #include "tag.h"
+#include "tree_sitter/array.h"
 #include "tree_sitter/parser.h"
 
 #include <wctype.h>
@@ -22,135 +23,109 @@ typedef struct {
     Array(Tag) tags;
 } Scanner;
 
-#define MAX(a, b) ((a) > (b) ? (a) : (b))
-
 static inline void advance(TSLexer *lexer) { lexer->advance(lexer, false); }
 
 static inline void skip(TSLexer *lexer) { lexer->advance(lexer, true); }
 
-// #define advance(lexer)                                                                                                 \
-//     do {                                                                                                               \
-//         printf("advance %c, line: %d\n", lexer->lookahead, __LINE__);                                                  \
-//         (lexer->advance)(lexer, false);                                                                                \
-//     } while (0)
-//
-// #define skip(lexer) \
-//     do { \
-//         printf("skip %c, line: %d\n", lexer->lookahead, __LINE__); \
-//         (lexer->advance)(lexer, true); \
-//     } while (0)
-
+// Tags that do not fit in the buffer are only counted.
 static unsigned serialize(Scanner *scanner, char *buffer) {
     uint16_t tag_count = scanner->tags.size > UINT16_MAX ? UINT16_MAX : scanner->tags.size;
     uint16_t serialized_tag_count = 0;
-
-    unsigned size = sizeof(tag_count);
-    memcpy(&buffer[size], &tag_count, sizeof(tag_count));
-    size += sizeof(tag_count);
+    unsigned size = 2 * sizeof(uint16_t);
 
     for (; serialized_tag_count < tag_count; serialized_tag_count++) {
         Tag tag = scanner->tags.contents[serialized_tag_count];
-        if (tag.type == CUSTOM) {
-            unsigned name_length = tag.custom_tag_name.size;
-            if (name_length > UINT8_MAX) {
-                name_length = UINT8_MAX;
-            }
-            if (size + 2 + name_length >= TREE_SITTER_SERIALIZATION_BUFFER_SIZE) {
-                break;
-            }
-            buffer[size++] = (char)tag.type;
-            buffer[size++] = (char)name_length;
-            strncpy(&buffer[size], tag.custom_tag_name.contents, name_length);
-            size += name_length;
-        } else {
-            if (size + 1 >= TREE_SITTER_SERIALIZATION_BUFFER_SIZE) {
-                break;
-            }
-            buffer[size++] = (char)tag.type;
+        unsigned tag_size = tag.type == CUSTOM ? 1 + sizeof(tag.name_hash) : 1;
+        if (size + tag_size > TREE_SITTER_SERIALIZATION_BUFFER_SIZE) {
+            break;
         }
+        buffer[size] = (char)tag.type;
+        memcpy(&buffer[size + 1], &tag.name_hash, tag_size - 1);
+        size += tag_size;
     }
 
-    memcpy(&buffer[0], &serialized_tag_count, sizeof(serialized_tag_count));
+    memcpy(&buffer[0], &serialized_tag_count, sizeof(uint16_t));
+    memcpy(&buffer[sizeof(uint16_t)], &tag_count, sizeof(uint16_t));
     return size;
 }
 
 static void deserialize(Scanner *scanner, const char *buffer, unsigned length) {
-    for (unsigned i = 0; i < scanner->tags.size; i++) {
-        tag_free(&scanner->tags.contents[i]);
-    }
     array_clear(&scanner->tags);
+    if (length == 0) {
+        return;
+    }
 
-    if (length > 0) {
-        unsigned size = 0;
-        uint16_t tag_count = 0;
-        uint16_t serialized_tag_count = 0;
+    uint16_t serialized_tag_count, tag_count;
+    memcpy(&serialized_tag_count, &buffer[0], sizeof(uint16_t));
+    memcpy(&tag_count, &buffer[sizeof(uint16_t)], sizeof(uint16_t));
+    unsigned size = 2 * sizeof(uint16_t);
 
-        memcpy(&serialized_tag_count, &buffer[size], sizeof(serialized_tag_count));
-        size += sizeof(serialized_tag_count);
-
-        memcpy(&tag_count, &buffer[size], sizeof(tag_count));
-        size += sizeof(tag_count);
-
-        array_reserve(&scanner->tags, tag_count);
-        if (tag_count > 0) {
-            unsigned iter = 0;
-            for (iter = 0; iter < serialized_tag_count; iter++) {
-                Tag tag = tag_new();
-                tag.type = (TagType)buffer[size++];
-                if (tag.type == CUSTOM) {
-                    uint16_t name_length = (uint8_t)buffer[size++];
-                    array_reserve(&tag.custom_tag_name, name_length);
-                    tag.custom_tag_name.size = name_length;
-                    memcpy(tag.custom_tag_name.contents, &buffer[size], name_length);
-                    size += name_length;
-                }
-                array_push(&scanner->tags, tag);
-            }
-            // add zero tags if we didn't read enough, this is because the
-            // buffer had no more room but we held more tags.
-            for (; iter < tag_count; iter++) {
-                array_push(&scanner->tags, tag_new());
+    array_reserve(&scanner->tags, tag_count);
+    for (unsigned i = 0; i < tag_count; i++) {
+        Tag tag = {END_, 0};
+        if (i < serialized_tag_count) {
+            tag.type = (TagType)(uint8_t)buffer[size++];
+            if (tag.type == CUSTOM) {
+                memcpy(&tag.name_hash, &buffer[size], sizeof(tag.name_hash));
+                size += sizeof(tag.name_hash);
             }
         }
+        array_push(&scanner->tags, tag);
     }
 }
 
-static String scan_tag_name(TSLexer *lexer) {
-    String tag_name = array_new();
-    while (iswalnum(lexer->lookahead) || lexer->lookahead == '-' || lexer->lookahead == ':') {
-        array_push(&tag_name, towupper(lexer->lookahead));
+static inline bool is_letter(int32_t c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); }
+
+static inline bool is_tag_name_char(int32_t c) {
+    return is_letter(c) || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == ':' || c >= 0x80;
+}
+
+// Returns a tag of type END_ if there is no tag name. Unlike in HTML, case
+// matters: `<link>` is an HTML element, but `<Link>` is a component.
+static Tag scan_tag_name(TSLexer *lexer) {
+    Tag tag = {END_, 0};
+    if (!is_letter(lexer->lookahead)) {
+        return tag;
+    }
+
+    char name[sizeof(TAG_TYPES_BY_TAG_NAME[0].tag_name)] = {0};
+    uint32_t hash = 2166136261u; // FNV-1a
+    unsigned length = 0;
+    for (; is_tag_name_char(lexer->lookahead); length++) {
+        int32_t c = lexer->lookahead;
+        if (length < sizeof(name)) {
+            name[length] = c < 0x80 ? (char)c : '?';
+        }
+        hash = (hash ^ (uint32_t)c) * 16777619u;
         advance(lexer);
     }
-    return tag_name;
+
+    tag.type = length < sizeof(name) ? tag_type_for_name(name) : CUSTOM;
+    if (tag.type == CUSTOM) {
+        tag.name_hash = hash;
+    }
+    return tag;
 }
 
 static bool scan_comment(TSLexer *lexer) {
-    if (lexer->lookahead != '-') {
-        return false;
-    }
-    advance(lexer);
-    if (lexer->lookahead != '-') {
-        return false;
-    }
-    advance(lexer);
-
-    unsigned dashes = 0;
-    while (lexer->lookahead) {
-        switch (lexer->lookahead) {
-            case '-':
-                ++dashes;
-                break;
-            case '>':
-                if (dashes >= 2) {
-                    lexer->result_symbol = COMMENT;
-                    advance(lexer);
-                    lexer->mark_end(lexer);
-                    return true;
-                }
-            default:
-                dashes = 0;
+    for (int i = 0; i < 2; i++) {
+        if (lexer->lookahead != '-') {
+            return false;
         }
         advance(lexer);
+    }
+
+    // The opening dashes count: `<!-->` is a complete comment.
+    unsigned dashes = 2;
+    while (!lexer->eof(lexer)) {
+        int32_t c = lexer->lookahead;
+        advance(lexer);
+        if (c == '>' && dashes >= 2) {
+            lexer->result_symbol = COMMENT;
+            lexer->mark_end(lexer);
+            return true;
+        }
+        dashes = c == '-' ? dashes + 1 : 0;
     }
     return false;
 }
@@ -160,96 +135,69 @@ static bool scan_raw_text(Scanner *scanner, TSLexer *lexer) {
         return false;
     }
 
-    lexer->mark_end(lexer);
-
-    const char *end_delimiter = array_back(&scanner->tags)->type == SCRIPT ? "</SCRIPT" : "</STYLE";
-
-    unsigned delimiter_index = 0;
-    while (lexer->lookahead) {
-        if (towupper(lexer->lookahead) == end_delimiter[delimiter_index]) {
-            delimiter_index++;
-            if (delimiter_index == strlen(end_delimiter)) {
-                break;
-            }
+    bool has_text = false;
+    lexer->result_symbol = RAW_TEXT;
+    while (!lexer->eof(lexer)) {
+        if (lexer->lookahead != '<') {
             advance(lexer);
         } else {
-            delimiter_index = 0;
-            advance(lexer);
             lexer->mark_end(lexer);
+            advance(lexer);
+            if (lexer->lookahead == '/') {
+                advance(lexer);
+                Tag tag = scan_tag_name(lexer);
+                if (tag_eq(array_back(&scanner->tags), &tag) &&
+                    (iswspace(lexer->lookahead) || lexer->lookahead == '/' || lexer->lookahead == '>')) {
+                    return has_text;
+                }
+            }
         }
+        has_text = true;
     }
+    lexer->mark_end(lexer);
+    return has_text;
+}
 
-    lexer->result_symbol = RAW_TEXT;
+static bool close_implicitly(Scanner *scanner, TSLexer *lexer) {
+    (void)array_pop(&scanner->tags);
+    lexer->result_symbol = IMPLICIT_END_TAG;
     return true;
 }
 
-static inline void pop_tag(Scanner *scanner) {
-    Tag popped_tag = array_pop(&scanner->tags);
-    tag_free(&popped_tag);
-}
-
+// Leaves the end of the token where the caller marked it.
 static bool scan_implicit_end_tag(Scanner *scanner, TSLexer *lexer) {
-    Tag *parent = scanner->tags.size == 0 ? NULL : array_back(&scanner->tags);
-
-    bool is_closing_tag = false;
-    if (lexer->lookahead == '/') {
-        is_closing_tag = true;
-        advance(lexer);
-    } else {
-        if (parent && tag_is_void(parent)) {
-            pop_tag(scanner);
-            lexer->result_symbol = IMPLICIT_END_TAG;
-            return true;
-        }
-    }
-
-    String tag_name = scan_tag_name(lexer);
-    if (tag_name.size == 0 && !lexer->eof(lexer)) {
-        array_delete(&tag_name);
+    if (scanner->tags.size == 0) {
         return false;
     }
-
-    Tag next_tag = tag_for_name(tag_name);
-
-    if (is_closing_tag) {
-        // The tag correctly closes the topmost element on the stack
-        if (scanner->tags.size > 0 && tag_eq(array_back(&scanner->tags), &next_tag)) {
-            tag_free(&next_tag);
-            return false;
-        }
-
-        // Otherwise, dig deeper and queue implicit end tags (to be nice in
-        // the case of malformed HTML)
-        for (unsigned i = scanner->tags.size; i > 0; i--) {
-            if (scanner->tags.contents[i - 1].type == next_tag.type) {
-                pop_tag(scanner);
-                lexer->result_symbol = IMPLICIT_END_TAG;
-                tag_free(&next_tag);
-                return true;
-            }
-        }
-    } else if (parent &&
-               (!tag_can_contain(parent, &next_tag) ||
-                ((parent->type == HTML || parent->type == HEAD || parent->type == BODY) && lexer->eof(lexer)))) {
-        pop_tag(scanner);
-        lexer->result_symbol = IMPLICIT_END_TAG;
-        tag_free(&next_tag);
-        return true;
+    if (lexer->eof(lexer)) {
+        return close_implicitly(scanner, lexer);
     }
 
-    tag_free(&next_tag);
+    const Tag *parent = array_back(&scanner->tags);
+    if (lexer->lookahead != '/') {
+        Tag tag = scan_tag_name(lexer);
+        return tag.type != END_ && !tag_can_contain(parent, &tag) && close_implicitly(scanner, lexer);
+    }
+
+    // An end tag also closes all elements inside the one it belongs to.
+    advance(lexer);
+    Tag tag = scan_tag_name(lexer);
+    if (tag.type == END_ || tag_eq(parent, &tag)) {
+        return false;
+    }
+    for (unsigned i = scanner->tags.size - 1; i > 0; i--) {
+        if (tag_eq(&scanner->tags.contents[i - 1], &tag)) {
+            return close_implicitly(scanner, lexer);
+        }
+    }
     return false;
 }
 
 static bool scan_start_tag_name(Scanner *scanner, TSLexer *lexer) {
-    String tag_name = scan_tag_name(lexer);
-
-    if (tag_name.size == 0) {
-        array_delete(&tag_name);
+    Tag tag = scan_tag_name(lexer);
+    if (tag.type == END_) {
         return false;
     }
-
-    Tag tag = tag_for_name(tag_name);
     array_push(&scanner->tags, tag);
     switch (tag.type) {
         case TEMPLATE:
@@ -265,178 +213,131 @@ static bool scan_start_tag_name(Scanner *scanner, TSLexer *lexer) {
             lexer->result_symbol = START_TAG_NAME;
             break;
     }
-
+    lexer->mark_end(lexer);
     return true;
 }
 
 static bool scan_end_tag_name(Scanner *scanner, TSLexer *lexer) {
-    String tag_name = scan_tag_name(lexer);
-
-    if (tag_name.size == 0) {
-        array_delete(&tag_name);
+    Tag tag = scan_tag_name(lexer);
+    if (tag.type == END_) {
         return false;
     }
-
-    Tag tag = tag_for_name(tag_name);
     if (scanner->tags.size > 0 && tag_eq(array_back(&scanner->tags), &tag)) {
-        pop_tag(scanner);
+        (void)array_pop(&scanner->tags);
         lexer->result_symbol = END_TAG_NAME;
     } else {
         lexer->result_symbol = ERRONEOUS_END_TAG_NAME;
     }
-
-    tag_free(&tag);
+    lexer->mark_end(lexer);
     return true;
 }
 
 static bool scan_self_closing_tag_delimiter(Scanner *scanner, TSLexer *lexer) {
     advance(lexer);
-    if (lexer->lookahead == '>') {
+    if (lexer->lookahead != '>' || scanner->tags.size == 0) {
+        return false;
+    }
+    advance(lexer);
+    (void)array_pop(&scanner->tags);
+    lexer->result_symbol = SELF_CLOSING_TAG_DELIMITER;
+    lexer->mark_end(lexer);
+    return true;
+}
+
+// Only `}}` ends an interpolation, but `{{` means that it was not closed.
+static bool scan_interpolation_text(TSLexer *lexer) {
+    bool has_text = false;
+    lexer->result_symbol = INTERPOLATION_TEXT;
+    while (!lexer->eof(lexer)) {
+        int32_t c = lexer->lookahead;
+        lexer->mark_end(lexer);
         advance(lexer);
-        if (scanner->tags.size > 0) {
-            Tag last_tag = array_pop(&scanner->tags);
-            tag_free(&last_tag);
-            lexer->result_symbol = SELF_CLOSING_TAG_DELIMITER;
+        if ((c == '{' || c == '}') && lexer->lookahead == c) {
+            return c == '}' && has_text;
         }
-        return true;
+        has_text = true;
     }
     return false;
 }
 
-static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
-    bool is_error_recovery = valid_symbols[START_TAG_NAME] && valid_symbols[RAW_TEXT];
-    if (!is_error_recovery && lexer->lookahead != '<' &&
-        (valid_symbols[TEXT_FRAGMENT] || valid_symbols[INTERPOLATION_TEXT])) {
-        bool advanced_once = false;
+static inline bool is_markup(int32_t c, int32_t next) {
+    return c == '<' ? is_letter(next) || next == '/' || next == '!' || next == '?' : c == '{' && next == '{';
+}
 
-        if (!valid_symbols[COMMENT]) {
-            while (iswspace(lexer->lookahead)) {
-                skip(lexer);
-            }
+// Scans text up to the next tag, comment, or interpolation, without the
+// whitespace at the end.
+static bool scan_text_fragment(TSLexer *lexer, bool has_text) {
+    lexer->result_symbol = TEXT_FRAGMENT;
+    while (!lexer->eof(lexer)) {
+        int32_t c = lexer->lookahead;
+        advance(lexer);
+        if (is_markup(c, lexer->lookahead)) {
+            break;
         }
-
-        while (!lexer->eof(lexer)) {
-            switch (lexer->lookahead) {
-                case '<':
-                    lexer->mark_end(lexer);
-                    advance(lexer);
-                    if (iswalpha(lexer->lookahead) || lexer->lookahead == '!' || lexer->lookahead == '?' ||
-                        lexer->lookahead == '/') {
-                        goto loop_exit;
-                    }
-                    advanced_once = true;
-                    break;
-
-                case '{':
-                    lexer->mark_end(lexer);
-                    advance(lexer);
-                    if (lexer->lookahead == '{') {
-                        goto loop_exit;
-                    }
-                    advanced_once = true;
-                    break;
-
-                case '}':
-                    if (valid_symbols[INTERPOLATION_TEXT]) {
-                        lexer->mark_end(lexer);
-                        advance(lexer);
-                        if (lexer->lookahead == '}') {
-                            lexer->result_symbol = INTERPOLATION_TEXT;
-                            return advanced_once;
-                        }
-                        break;
-                    }
-                    advance(lexer);
-                    advanced_once = true;
-                    break;
-
-                case '\r':
-                    advance(lexer);
-                    // Mirror `default` case behavior if this is _not_ a CRLF, otherwise fallthrough and handle newline
-                    if (lexer->lookahead != '\n') {
-                        advanced_once = true;
-                        advance(lexer);
-                        break;
-                    }
-                case '\n':
-                    if (valid_symbols[TEXT_FRAGMENT]) {
-                        lexer->mark_end(lexer);
-                        while (iswspace(lexer->lookahead)) {
-                            if (advanced_once) {
-                                advance(lexer);
-                            } else {
-                                skip(lexer);
-                            }
-                        }
-                        if (lexer->lookahead == '<' || lexer->lookahead == '>') {
-                            goto loop_exit;
-                        }
-                    } else {
-                        advance(lexer);
-                    }
-                    break;
-
-                default:
-                    advanced_once |= lexer->lookahead != '\n';
-                    advance(lexer);
-                    break;
-            }
-        }
-
-        if (lexer->eof(lexer)) {
-            return false;
-        }
-
-    loop_exit:
-        if (advanced_once) {
-            lexer->result_symbol = TEXT_FRAGMENT;
-            return true;
+        if (!iswspace(c)) {
+            lexer->mark_end(lexer);
+            has_text = true;
         }
     }
+    return has_text;
+}
 
-    if (valid_symbols[RAW_TEXT] && !valid_symbols[START_TAG_NAME] && !valid_symbols[END_TAG_NAME]) {
+static bool scan(Scanner *scanner, TSLexer *lexer, const bool *valid_symbols) {
+    // All symbols are valid during error recovery.
+    bool recovering = valid_symbols[RAW_TEXT] && valid_symbols[START_TAG_NAME];
+
+    if (valid_symbols[RAW_TEXT] && !recovering) {
         return scan_raw_text(scanner, lexer);
+    }
+    if (valid_symbols[INTERPOLATION_TEXT] && !recovering) {
+        return scan_interpolation_text(lexer);
+    }
+
+    // Implicit end tags go before the whitespace.
+    lexer->mark_end(lexer);
+
+    if (valid_symbols[IMPLICIT_END_TAG] && !recovering && scanner->tags.size > 0 &&
+        tag_is_void(array_back(&scanner->tags))) {
+        return close_implicitly(scanner, lexer);
     }
 
     while (iswspace(lexer->lookahead)) {
         skip(lexer);
     }
 
-    switch (lexer->lookahead) {
-        case '<':
-            lexer->mark_end(lexer);
-            advance(lexer);
-
-            if (lexer->lookahead == '!') {
-                advance(lexer);
-                return scan_comment(lexer);
-            }
-
-            if (valid_symbols[IMPLICIT_END_TAG]) {
-                return scan_implicit_end_tag(scanner, lexer);
-            }
-            break;
-
-        case '\0':
-            if (valid_symbols[IMPLICIT_END_TAG]) {
-                return scan_implicit_end_tag(scanner, lexer);
-            }
-            break;
-
-        case '/':
-            if (valid_symbols[SELF_CLOSING_TAG_DELIMITER]) {
-                return scan_self_closing_tag_delimiter(scanner, lexer);
-            }
-            break;
-
-        default:
-            if ((valid_symbols[START_TAG_NAME] || valid_symbols[END_TAG_NAME]) && !valid_symbols[RAW_TEXT]) {
-                return valid_symbols[START_TAG_NAME] ? scan_start_tag_name(scanner, lexer)
-                                                     : scan_end_tag_name(scanner, lexer);
-            }
+    if (lexer->eof(lexer)) {
+        return valid_symbols[IMPLICIT_END_TAG] && scan_implicit_end_tag(scanner, lexer);
     }
 
-    return false;
+    if (lexer->lookahead == '<') {
+        advance(lexer);
+        if (lexer->lookahead == '!') {
+            advance(lexer);
+            return valid_symbols[COMMENT] && scan_comment(lexer);
+        }
+        if (valid_symbols[TEXT_FRAGMENT] && !recovering && !is_markup('<', lexer->lookahead)) {
+            lexer->mark_end(lexer);
+            return scan_text_fragment(lexer, true);
+        }
+        return valid_symbols[IMPLICIT_END_TAG] && scan_implicit_end_tag(scanner, lexer);
+    }
+
+    if (valid_symbols[TEXT_FRAGMENT] && !recovering) {
+        return scan_text_fragment(lexer, false);
+    }
+
+    if (lexer->lookahead == '/') {
+        return valid_symbols[SELF_CLOSING_TAG_DELIMITER] && scan_self_closing_tag_delimiter(scanner, lexer);
+    }
+
+    if (recovering) {
+        return false;
+    }
+    if (valid_symbols[START_TAG_NAME]) {
+        return scan_start_tag_name(scanner, lexer);
+    }
+    return (valid_symbols[END_TAG_NAME] || valid_symbols[ERRONEOUS_END_TAG_NAME]) &&
+           scan_end_tag_name(scanner, lexer);
 }
 
 void *tree_sitter_vue_external_scanner_create() {
@@ -461,9 +362,6 @@ void tree_sitter_vue_external_scanner_deserialize(void *payload, const char *buf
 
 void tree_sitter_vue_external_scanner_destroy(void *payload) {
     Scanner *scanner = (Scanner *)payload;
-    for (unsigned i = 0; i < scanner->tags.size; i++) {
-        tag_free(array_get(&scanner->tags, i));
-    }
     array_delete(&scanner->tags);
     ts_free(scanner);
 }
