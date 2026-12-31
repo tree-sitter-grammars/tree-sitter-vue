@@ -23,7 +23,7 @@
   "dependencies": {
     "node-addon-api": "^8.5.0",
     "node-gyp-build": "^4.8.4",
-    "tree-sitter-html": "=0.23.2"
+    "tree-sitter-html": "github:tree-sitter-grammars/tree-sitter-html#7112154f8297daeacebb8b87e4487362ce35bb0c"
   },
   "devDependencies": {
     "prebuildify": "^6.0.1",
