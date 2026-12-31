@@ -59,7 +59,15 @@ export default grammar(HTML, {
 
     self_closing_tag: $ => seq(
       '<',
-      alias(choice($._start_tag_name, $._template_start_tag_name), $.tag_name),
+      alias(
+        choice(
+          $._start_tag_name,
+          $._script_start_tag_name,
+          $._style_start_tag_name,
+          $._template_start_tag_name,
+        ),
+        $.tag_name,
+      ),
       repeat($._attribute),
       '/>',
     ),

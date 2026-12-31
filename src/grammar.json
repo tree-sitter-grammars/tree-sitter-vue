@@ -48,6 +48,10 @@
           "members": [
             {
               "type": "SYMBOL",
+              "name": "comment"
+            },
+            {
+              "type": "SYMBOL",
               "name": "doctype"
             },
             {
@@ -289,6 +293,14 @@
               },
               {
                 "type": "SYMBOL",
+                "name": "_script_start_tag_name"
+              },
+              {
+                "type": "SYMBOL",
+                "name": "_style_start_tag_name"
+              },
+              {
+                "type": "SYMBOL",
                 "name": "_template_start_tag_name"
               }
             ]
@@ -393,11 +405,27 @@
     },
     "attribute_value": {
       "type": "PATTERN",
-      "value": "[^<>\"'=\\s]+"
+      "value": "[^<>\"'=\\s][^<>\"'\\s]*"
     },
     "entity": {
-      "type": "PATTERN",
-      "value": "&(#([xX][0-9a-fA-F]{1,6}|[0-9]{1,5})|[A-Za-z]{1,30});?"
+      "type": "TOKEN",
+      "content": {
+        "type": "CHOICE",
+        "members": [
+          {
+            "type": "PATTERN",
+            "value": "&#([xX][0-9a-fA-F]{1,6}|[0-9]{1,7});?"
+          },
+          {
+            "type": "PATTERN",
+            "value": "&[A-Za-z][A-Za-z0-9]{1,30};"
+          },
+          {
+            "type": "PATTERN",
+            "value": "&(amp|copy|gt|lt|nbsp|quot|reg)"
+          }
+        ]
+      }
     },
     "quoted_attribute_value": {
       "type": "CHOICE",
@@ -415,8 +443,11 @@
                 {
                   "type": "ALIAS",
                   "content": {
-                    "type": "PATTERN",
-                    "value": "[^']+"
+                    "type": "IMMEDIATE_TOKEN",
+                    "content": {
+                      "type": "PATTERN",
+                      "value": "[^']+"
+                    }
                   },
                   "named": true,
                   "value": "attribute_value"
@@ -445,8 +476,11 @@
                 {
                   "type": "ALIAS",
                   "content": {
-                    "type": "PATTERN",
-                    "value": "[^\"]+"
+                    "type": "IMMEDIATE_TOKEN",
+                    "content": {
+                      "type": "PATTERN",
+                      "value": "[^\"]+"
+                    }
                   },
                   "named": true,
                   "value": "attribute_value"
@@ -831,10 +865,6 @@
     }
   },
   "extras": [
-    {
-      "type": "SYMBOL",
-      "name": "comment"
-    },
     {
       "type": "PATTERN",
       "value": "\\s+"
